@@ -40,9 +40,14 @@ import {IConfidentialERC7540} from "../interfaces/IConfidentialERC7540.sol";
  *   3. `redeem(receiver, controller)`: simple `_transferOut` of the reserved assets to
  *      receiver. Resets the claimable bucket.
  *
- * Productive NAV = `confidentialTotalAssets() - _totalPendingDepositAssets`. Excluding the
- * pending pool ensures concurrent deposit requests don't dilute one another and saves the
- * first-deposit edge case from the `assets / (assets + 1) = 0` degeneracy.
+ * Productive NAV = `confidentialTotalAssets() - _totalPendingDepositAssets -
+ * _totalClaimableRedeemAssets`. Excluding the pending pool ensures concurrent deposit requests
+ * don't dilute one another and saves the first-deposit edge case from the
+ * `assets / (assets + 1) = 0` degeneracy. Excluding the claimable-redeem pool is critical for
+ * solvency: `approveRedeem` burns the escrowed shares immediately but the matching assets stay
+ * in the vault balance until the controller claims via `redeem(receiver, controller)`; without
+ * the exclusion the next settlement would price against an unreduced asset balance and a
+ * reduced share count, over-crediting the next redeemer and leaving the vault insolvent.
  *
  * The vault owner is the only account that can observe aggregated totals (encrypted handle ACL
  * is granted to the vault and `owner()`). Individual users see only their own buckets.
@@ -82,10 +87,22 @@ contract ConfidentialERC7540 is ConfidentialERC4626, IConfidentialERC7540, Ownab
      * admin `approveDeposit`s an amount, the share side is minted against it and the counter
      * is decremented — the corresponding assets become productive from that point.
      *
-     * Invariant: `asset.confidentialBalanceOf(vault) - _totalPendingDepositAssets` equals the
-     * productive capital (i.e. assets with shares minted against them).
+     * Invariant: `asset.confidentialBalanceOf(vault) - _totalPendingDepositAssets -
+     * _totalClaimableRedeemAssets` equals the productive capital (i.e. assets with live shares
+     * minted against them).
      */
     euint256 private _totalPendingDepositAssets;
+
+    /**
+     * @dev Running sum of assets reserved for approved-but-unclaimed redeems across every
+     * controller (the aggregate of `_claimableRedeemAssets`). Incremented at {approveRedeem}
+     * (where the escrowed shares are burned), decremented at claim time in
+     * `redeem(receiver, controller)` when the assets actually leave the vault balance.
+     *
+     * These assets sit in the vault's balance but no longer have shares backing them, so they
+     * must be excluded from the productive NAV alongside `_totalPendingDepositAssets`.
+     */
+    euint256 private _totalClaimableRedeemAssets;
 
     // ============ Errors ============
 
@@ -100,9 +117,11 @@ contract ConfidentialERC7540 is ConfidentialERC4626, IConfidentialERC7540, Ownab
         string memory contractURI_,
         address initialOwner_
     ) ConfidentialERC4626(asset_, name_, symbol_, contractURI_) Ownable(initialOwner_) {
-        // Seed the inflight counter so the first `requestDeposit` can add to a known handle.
+        // Seed the inflight counters so the first `requestDeposit` / `approveRedeem` can add
+        // to a known handle.
         euint256 zero = Nox.toEuint256(0);
         _totalPendingDepositAssets = zero;
+        _totalClaimableRedeemAssets = zero;
         Nox.allowThis(zero);
         Nox.allow(zero, initialOwner_);
     }
@@ -279,9 +298,7 @@ contract ConfidentialERC7540 is ConfidentialERC4626, IConfidentialERC7540, Ownab
         // Snapshot productive NAV BEFORE decrementing _totalPendingDepositAssets. At this
         // moment `_totalPendingDepositAssets` still contains the full pending of this
         // controller — correct, we must exclude it from the productive denominator.
-        (euint256 assetsBefore, euint256 supplyBefore) = _snapshot();
-        euint256 productiveAssets = Nox.sub(assetsBefore, _totalPendingDepositAssets);
-        Nox.allowThis(productiveAssets);
+        (euint256 productiveAssets, euint256 supplyBefore) = _productiveSnapshot();
         euint256 shares = _convertToShares(approved, productiveAssets, supplyBefore);
 
         // Mint the escrow shares to the vault. These shares increase totalSupply and sit on
@@ -336,16 +353,22 @@ contract ConfidentialERC7540 is ConfidentialERC4626, IConfidentialERC7540, Ownab
         newPending = Nox.select(success, newPending, _pendingRedeemShares[owner_]);
         euint256 approved = Nox.select(success, shares, Nox.toEuint256(0));
 
-        // Snapshot productive NAV (excluding pending deposits — see `approveDeposit` for the
-        // rationale; redeem-side has no pending-assets bucket of its own).
-        (euint256 assetsBefore, euint256 supplyBefore) = _snapshot();
-        euint256 productiveAssets = Nox.sub(assetsBefore, _totalPendingDepositAssets);
-        Nox.allowThis(productiveAssets);
+        // Snapshot productive NAV (excluding pending deposits and previously-reserved redeem
+        // assets — see `approveDeposit` / `_productiveSnapshot` for the rationale).
+        (euint256 productiveAssets, euint256 supplyBefore) = _productiveSnapshot();
         euint256 assetsOut = _convertToAssets(approved, productiveAssets, supplyBefore);
         Nox.allowThis(assetsOut);
 
         // Burn the escrowed shares now (iso OZ `_fulfillRedeem`).
         _burn(address(this), approved);
+
+        // Reserve the assets owed to this controller: they stay in the vault's balance until
+        // the claim, but from this point on they have no shares backing them and must be
+        // excluded from every subsequent productive-NAV snapshot.
+        euint256 newTotalClaimableAssets = Nox.add(_totalClaimableRedeemAssets, assetsOut);
+        _totalClaimableRedeemAssets = newTotalClaimableAssets;
+        Nox.allowThis(newTotalClaimableAssets);
+        Nox.allow(newTotalClaimableAssets, owner());
 
         // Persist pending bucket.
         _pendingRedeemShares[owner_] = newPending;
@@ -421,6 +444,14 @@ contract ConfidentialERC7540 is ConfidentialERC4626, IConfidentialERC7540, Ownab
         _claimableRedeemAssets[controller] = zero;
         Nox.allowThis(zero);
 
+        // Release the reservation: the claimed assets leave the vault balance below, so they
+        // must stop being excluded from the productive NAV. `assets` is this controller's full
+        // bucket and the counter is the sum of all buckets, so the subtraction cannot underflow.
+        euint256 newTotalClaimableAssets = Nox.sub(_totalClaimableRedeemAssets, assets);
+        _totalClaimableRedeemAssets = newTotalClaimableAssets;
+        Nox.allowThis(newTotalClaimableAssets);
+        Nox.allow(newTotalClaimableAssets, owner());
+
         Nox.allowThis(assets);
         euint256 sent = _transferOut(receiver, assets);
         emit RedeemClaimed(controller, receiver, sent);
@@ -458,6 +489,34 @@ contract ConfidentialERC7540 is ConfidentialERC4626, IConfidentialERC7540, Ownab
      */
     function totalPendingDepositAssets() external view returns (euint256) {
         return _totalPendingDepositAssets;
+    }
+
+    /**
+     * @dev Encrypted running sum of assets reserved for approved-but-unclaimed redeems across
+     * all controllers. Same ACL policy as {totalPendingDepositAssets}: only the vault itself
+     * and the admin (`owner()`) can decrypt this handle.
+     */
+    function totalClaimableRedeemAssets() external view returns (euint256) {
+        return _totalClaimableRedeemAssets;
+    }
+
+    // ============ Internal ============
+
+    /**
+     * @dev Productive-NAV snapshot shared by {approveDeposit} and {approveRedeem}:
+     * `productiveAssets = confidentialTotalAssets() - _totalPendingDepositAssets -
+     * _totalClaimableRedeemAssets`. Both exclusions are amounts physically held by the vault
+     * with no live shares against them (deposits awaiting approval, redeem payouts awaiting
+     * claim), so the subtraction cannot underflow.
+     */
+    function _productiveSnapshot() internal returns (euint256 productiveAssets, euint256 supplyBefore) {
+        euint256 assetsBefore;
+        (assetsBefore, supplyBefore) = _snapshot();
+        productiveAssets = Nox.sub(
+            Nox.sub(assetsBefore, _totalPendingDepositAssets),
+            _totalClaimableRedeemAssets
+        );
+        Nox.allowThis(productiveAssets);
     }
 
     // ============ Admin viewership (totalSupply / totalAssets) ============

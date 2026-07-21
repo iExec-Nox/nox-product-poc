@@ -14,6 +14,10 @@
  *    buckets, totalPendingDepositAssets, user balance.
  *  - First-deposit ratio is asserted to be 1:1 (seed mint) — this is what the OZ-style
  *    approve-time NAV refactor is designed to guarantee.
+ *  - Regression (Occulta / WTF Hackathon report): assets reserved by an approved-but-
+ *    unclaimed redeem must be excluded from the productive NAV. A deposit settled while
+ *    a redeem payout is still unclaimed must mint at the seed ratio, not against the
+ *    unreduced vault balance.
  *
  * Running:
  *   # required env (in .env):
@@ -31,7 +35,7 @@
 import assert from "node:assert/strict";
 import { describe, it, before } from "node:test";
 import { network } from "hardhat";
-import { formatUnits, getAddress, parseAbi, type Address, type PublicClient } from "viem";
+import { formatUnits, getAddress, parseAbi, type Abi, type Address, type PublicClient } from "viem";
 import { createViemHandleClient, type HandleClient } from "@iexec-nox/handle";
 
 // ─────────────── Env ───────────────
@@ -198,9 +202,12 @@ describe("ConfidentialERC7540 e2e — Arbitrum Sepolia (live)", async () => {
     args: [SIGNER],
   })) as bigint;
   console.log(`USDC: ${USDC} · signer bal = ${formatUnits(usdcBal, USDC_DECIMALS)} USDC`);
+  // Test 1 wraps DEPOSIT_AMOUNT once; the NAV regression test wraps it a second time for
+  // its probe deposit (the first deposit of that test reuses the cUSDC returned by test 2).
+  const REQUIRED_USDC = 2n * DEPOSIT_AMOUNT_USDC;
   assert(
-    usdcBal >= DEPOSIT_AMOUNT_USDC,
-    `Signer needs at least ${DEPOSIT_AMOUNT_USDC} atomic USDC to run the e2e; found ${usdcBal}.`,
+    usdcBal >= REQUIRED_USDC,
+    `Signer needs at least ${REQUIRED_USDC} atomic USDC to run the e2e; found ${usdcBal}.`,
   );
 
   let vaultAddress: Address;
@@ -562,5 +569,118 @@ describe("ConfidentialERC7540 e2e — Arbitrum Sepolia (live)", async () => {
     );
 
     console.log("\n✅ Redeem lifecycle invariants verified.");
+  });
+
+  it("regression (Occulta report): approved-but-unclaimed redeem assets are excluded from the productive NAV", async () => {
+    // Scenario: a redeem is approved (shares burned, assets reserved in the vault balance)
+    // but NOT claimed, then a new deposit is settled. Before the fix the deposit was priced
+    // against the unreduced asset balance with a reduced share count, so it minted ~10^4×
+    // fewer shares than the seed ratio; two sequential redeemers hit the dual symptom
+    // (over-credit → ~50% insolvency). The probe deposit below discriminates: at a truly
+    // empty productive vault it must mint exactly at the seed ratio.
+    const sendTx = async (address: Address, abi: Abi, functionName: string, args: readonly unknown[]) => {
+      const fees = await bumpFees(publicClient);
+      const tx = await wallet.writeContract({ address, abi, functionName, args, ...fees });
+      await publicClient.waitForTransactionReceipt({ hash: tx });
+    };
+    const allowToVault = async (handle: `0x${string}`) =>
+      sendTx(NOX_COMPUTE, noxAbi, "allow", [handle, vaultAddress]);
+
+    // ─── Deposit lifecycle with the cUSDC returned by the redeem test above ───
+    console.log("\n[deposit] re-deposit the cUSDC returned by the previous test");
+    const cusdcHandle = (await publicClient.readContract({
+      address: CUSDC,
+      abi: wrapperAbi,
+      functionName: "confidentialBalanceOf",
+      args: [SIGNER],
+    })) as `0x${string}`;
+    const cusdcBal = await decryptBigInt(handleClient, cusdcHandle, "cUSDC balance");
+    assert.equal(cusdcBal, DEPOSIT_AMOUNT_USDC, "redeem test must have left the underlying on the signer");
+    await allowToVault(cusdcHandle);
+    await sendTx(vaultAddress, vaultRequestDepositAbi, "requestDeposit", [cusdcHandle, SIGNER, SIGNER]);
+    await sendTx(vaultAddress, vaultApproveDepositAbi, "approveDeposit", [
+      (await vault.read.pendingDepositRequest([SIGNER])) as `0x${string}`,
+      SIGNER,
+    ]);
+    await sendTx(vaultAddress, vaultDepositClaimAbi, "deposit", [SIGNER, SIGNER]);
+
+    // ─── Approve a full redeem, do NOT claim ───
+    console.log("\n[redeem] requestRedeem + approveRedeem, claim deliberately deferred");
+    const sharesHandle = (await vault.read.confidentialBalanceOf([SIGNER])) as `0x${string}`;
+    await allowToVault(sharesHandle);
+    await sendTx(vaultAddress, vaultRequestRedeemAbi, "requestRedeem", [sharesHandle, SIGNER, SIGNER]);
+    await sendTx(vaultAddress, vaultApproveRedeemAbi, "approveRedeem", [
+      (await vault.read.pendingRedeemRequest([SIGNER])) as `0x${string}`,
+      SIGNER,
+    ]);
+
+    // State: shares all burned, payout still sitting in the vault balance, reservation live.
+    const supplyAfterApprove = await decryptBigInt(
+      handleClient,
+      (await vault.read.confidentialTotalSupply()) as `0x${string}`,
+      "totalSupply (post-approveRedeem)",
+    );
+    assert.equal(supplyAfterApprove, 0n, "all shares must be burned at approveRedeem");
+    const reserved = await decryptBigInt(
+      handleClient,
+      (await vault.read.totalClaimableRedeemAssets()) as `0x${string}`,
+      "totalClaimableRedeemAssets",
+    );
+    assert.equal(reserved, DEPOSIT_AMOUNT_USDC, "the full payout must be reserved while unclaimed");
+
+    // ─── Probe deposit: wrap fresh USDC and settle it while the payout is unclaimed ───
+    console.log("\n[probe] settle a fresh deposit while the redeem payout is unclaimed");
+    await sendTx(USDC, erc20Abi, "approve", [CUSDC, DEPOSIT_AMOUNT_USDC]);
+    await sendTx(CUSDC, wrapperAbi, "wrap", [SIGNER, DEPOSIT_AMOUNT_USDC]);
+    const probeHandle = (await publicClient.readContract({
+      address: CUSDC,
+      abi: wrapperAbi,
+      functionName: "confidentialBalanceOf",
+      args: [SIGNER],
+    })) as `0x${string}`;
+    await allowToVault(probeHandle);
+    await sendTx(vaultAddress, vaultRequestDepositAbi, "requestDeposit", [probeHandle, SIGNER, SIGNER]);
+    await sendTx(vaultAddress, vaultApproveDepositAbi, "approveDeposit", [
+      (await vault.read.pendingDepositRequest([SIGNER])) as `0x${string}`,
+      SIGNER,
+    ]);
+
+    // THE regression assert. Productive NAV must be 0 (balance − pending − reserved), so the
+    // probe mints at the seed ratio. Before the fix the reserved payout inflated the
+    // denominator's asset side (productive = DEPOSIT_AMOUNT instead of 0) and the mint came
+    // out ~10^4× too small (≈ 999_900 shares instead of 10^10).
+    const supplyAfterProbe = await decryptBigInt(
+      handleClient,
+      (await vault.read.confidentialTotalSupply()) as `0x${string}`,
+      "totalSupply (post-probe-approve)",
+    );
+    assert.equal(
+      supplyAfterProbe,
+      EXPECTED_SHARES_FIRST_DEPOSIT,
+      "a deposit settled while a redeem payout is unclaimed must mint at the seed ratio",
+    );
+
+    // ─── Claim the deferred redeem: reservation released, payout intact ───
+    console.log("\n[claim] deferred redeem claim");
+    await sendTx(vaultAddress, vaultRedeemClaimAbi, "redeem", [SIGNER, SIGNER]);
+    const reservedPost = await decryptBigInt(
+      handleClient,
+      (await vault.read.totalClaimableRedeemAssets()) as `0x${string}`,
+      "totalClaimableRedeemAssets (post-claim)",
+    );
+    assert.equal(reservedPost, 0n, "reservation must be released once the payout is claimed");
+    const cusdcPost = await decryptBigInt(
+      handleClient,
+      (await publicClient.readContract({
+        address: CUSDC,
+        abi: wrapperAbi,
+        functionName: "confidentialBalanceOf",
+        args: [SIGNER],
+      })) as `0x${string}`,
+      "signer cUSDC balance (post-claim)",
+    );
+    assert.equal(cusdcPost, DEPOSIT_AMOUNT_USDC, "the deferred redeemer must receive the full payout");
+
+    console.log("\n✅ Productive-NAV reservation invariants verified.");
   });
 });
