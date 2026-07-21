@@ -19,7 +19,10 @@ type OnChainVault = {
   name: string;
   symbol: string;
   createdAt: number | null; // unix seconds (null if block timestamp couldn't be fetched)
+  blockNumber: bigint; // creation block — sort key (newest first), 0n if unknown
 };
+
+const PAGE_SIZE = 9;
 
 type VaultCardProps = {
   name: string;
@@ -229,9 +232,14 @@ export default function DiscoverPage() {
           name: args.name ?? "Confidential Vault",
           symbol: args.symbol ?? "cvTOKEN",
           createdAt: log.blockNumber != null ? (blockTs.get(log.blockNumber) ?? null) : null,
+          blockNumber: log.blockNumber ?? 0n,
         });
       }
-      return Array.from(byAddress.values());
+      // Newest first. Block number is a more reliable sort key than the timestamp, which is
+      // null when the getBlock call failed.
+      return Array.from(byAddress.values()).sort((a, b) =>
+        a.blockNumber === b.blockNumber ? 0 : a.blockNumber < b.blockNumber ? 1 : -1,
+      );
     },
   });
 
@@ -246,6 +254,16 @@ export default function DiscoverPage() {
         vaultAddress: v.address,
       })),
     [vaults],
+  );
+
+  const [page, setPage] = useState(0);
+  const pageCount = Math.max(1, Math.ceil(cards.length / PAGE_SIZE));
+  // Clamp instead of resetting in an effect: if the vault list shrinks under the current
+  // page (refetch), we land on the last valid page without an extra render.
+  const currentPage = Math.min(page, pageCount - 1);
+  const pageCards = useMemo(
+    () => cards.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE),
+    [cards, currentPage],
   );
 
   return (
@@ -336,11 +354,72 @@ export default function DiscoverPage() {
           No vaults deployed by the factory yet.
         </div>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 18 }}>
-          {cards.map((c) => (
-            <VaultCard key={c.href} {...c} />
-          ))}
-        </div>
+        <>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 18 }}>
+            {pageCards.map((c) => (
+              <VaultCard key={c.href} {...c} />
+            ))}
+          </div>
+          {pageCount > 1 && (
+            <div
+              style={{
+                marginTop: 20,
+                display: "flex",
+                justifyContent: "center",
+                alignItems: "center",
+                gap: 12,
+              }}
+            >
+              <button
+                onClick={() => setPage(Math.max(0, currentPage - 1))}
+                disabled={currentPage === 0}
+                aria-label="Previous page"
+                style={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: 10,
+                  background: "rgba(255,255,255,0.05)",
+                  border: "1px solid rgba(255,255,255,0.10)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  cursor: currentPage === 0 ? "default" : "pointer",
+                  opacity: currentPage === 0 ? 0.4 : 1,
+                }}
+              >
+                <MI name="chevron_left" size={18} color="var(--ct-fg-1)" />
+              </button>
+              <span
+                style={{
+                  font: "500 13px/18px var(--ct-font-ui)",
+                  color: "var(--ct-fg-4)",
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                Page {currentPage + 1} of {pageCount}
+              </span>
+              <button
+                onClick={() => setPage(Math.min(pageCount - 1, currentPage + 1))}
+                disabled={currentPage === pageCount - 1}
+                aria-label="Next page"
+                style={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: 10,
+                  background: "rgba(255,255,255,0.05)",
+                  border: "1px solid rgba(255,255,255,0.10)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  cursor: currentPage === pageCount - 1 ? "default" : "pointer",
+                  opacity: currentPage === pageCount - 1 ? 0.4 : 1,
+                }}
+              >
+                <MI name="chevron_right" size={18} color="var(--ct-fg-1)" />
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       <div
