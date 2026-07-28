@@ -3,7 +3,7 @@ export const CONFIG = {
     app: "https://cdefi.iex.ec",
     etherscan: "https://sepolia.etherscan.io",
     docs: "https://docs.iex.ec",
-    github: "https://github.com/iExec-Nox/demo-ctoken",
+    github: "https://github.com/iExec-Nox/nox-product-poc/tree/main/demo-ctoken",
     contact: "https://airtable.com/applLw3eU2LlWXv76/pagDYHSWf5kUuJGv1/form",
     coingeckoApi: "https://api.coingecko.com/api/v3/simple/price",
     faucets: {
